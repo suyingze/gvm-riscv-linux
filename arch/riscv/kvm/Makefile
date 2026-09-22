@@ -33,3 +33,5 @@ kvm-y += aia.o
 kvm-y += aia_device.o
 kvm-y += aia_aplic.o
 kvm-y += aia_imsic.o
+kvm-$(CONFIG_KVM_DSM) += dsm.o dsm-util.o dsm-rmap.o ivy.o
+kvm-$(CONFIG_KVM_DSM_TCP) += ktcp.o

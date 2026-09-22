@@ -1181,6 +1181,7 @@ struct kvm_ppc_resize_hpt {
 #define KVM_CAP_MEMORY_ATTRIBUTES 233
 #define KVM_CAP_GUEST_MEMFD 234
 #define KVM_CAP_VM_TYPES 235
+#define KVM_CAP_RISCV_DSM 249
 
 #ifdef KVM_CAP_IRQ_ROUTING
 
@@ -1549,6 +1550,32 @@ struct kvm_s390_ucas_mapping {
 #define KVM_SET_DEVICE_ATTR	  _IOW(KVMIO,  0xe1, struct kvm_device_attr)
 #define KVM_GET_DEVICE_ATTR	  _IOW(KVMIO,  0xe2, struct kvm_device_attr)
 #define KVM_HAS_DEVICE_ATTR	  _IOW(KVMIO,  0xe3, struct kvm_device_attr)
+
+/* RISC-V GiantVM distributed shared memory (TCP/Ivy). */
+struct kvm_dsm_params {
+	__u32 dsm_id;
+	__u32 cluster_iplist_len;
+	__u64 cluster_iplist;
+};
+#define KVM_DSM_ENABLE		  _IOW(KVMIO,  0xf0, struct kvm_dsm_params)
+
+struct kvm_dsm_memcpy {
+	__u8 write;
+	__u8 pad[7];
+	__u64 host_virt_addr;
+	__u64 userspace_addr;
+	__u64 length;
+};
+#define KVM_DSM_MEMCPY		  _IOW(KVMIO,  0xf1, struct kvm_dsm_memcpy)
+
+struct kvm_dsm_mempin {
+	__u8 write;
+	__u8 unpin;
+	__u8 pad[6];
+	__u64 host_virt_addr;
+	__u64 length;
+};
+#define KVM_DSM_MEMPIN		  _IOW(KVMIO,  0xf2, struct kvm_dsm_mempin)
 
 /*
  * ioctls for vcpu fds

@@ -13,6 +13,10 @@
 #include <linux/kvm_host.h>
 #include <asm/timex.h>
 
+#ifdef CONFIG_KVM_DSM
+#include "dsm.h"
+#endif
+
 const struct _kvm_stats_desc kvm_vm_stats_desc[] = {
 	KVM_GENERIC_VM_STATS()
 };
@@ -42,6 +46,14 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 		return r;
 	}
 
+#ifdef CONFIG_KVM_DSM
+	r = kvm_dsm_alloc(kvm);
+	if (r) {
+		kvm_riscv_gstage_free_pgd(kvm);
+		return r;
+	}
+#endif
+
 	kvm_riscv_aia_init_vm(kvm);
 
 	kvm_riscv_guest_timer_init(kvm);
@@ -52,6 +64,10 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 void kvm_arch_destroy_vm(struct kvm *kvm)
 {
 	kvm_destroy_vcpus(kvm);
+
+#ifdef CONFIG_KVM_DSM
+	kvm_dsm_free(kvm);
+#endif
 
 	kvm_riscv_aia_destroy_vm(kvm);
 }
@@ -189,6 +205,11 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_IMMEDIATE_EXIT:
 		r = 1;
 		break;
+#ifdef CONFIG_KVM_DSM
+	case KVM_CAP_RISCV_DSM:
+		r = 1;
+		break;
+#endif
 	case KVM_CAP_NR_VCPUS:
 		r = min_t(unsigned int, num_online_cpus(), KVM_MAX_VCPUS);
 		break;
@@ -291,11 +312,20 @@ out:
 
 int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 {
-#ifdef CONFIG_KVM_DSM_IRQ_FORWARD
+#if defined(CONFIG_KVM_DSM) || defined(CONFIG_KVM_DSM_IRQ_FORWARD)
 	struct kvm *kvm = filp->private_data;
+#ifdef CONFIG_KVM_DSM_IRQ_FORWARD
 	void __user *argp = (void __user *)arg;
+#endif
 
 	switch (ioctl) {
+#ifdef CONFIG_KVM_DSM
+	case KVM_DSM_ENABLE:
+	case KVM_DSM_MEMCPY:
+	case KVM_DSM_MEMPIN:
+		return kvm_vm_ioctl_dsm(kvm, ioctl, arg);
+#endif
+#ifdef CONFIG_KVM_DSM_IRQ_FORWARD
 	case KVM_DSM_IPI: {
 		struct kvm_dsm_riscv_ipi params;
 
@@ -310,8 +340,9 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 			return -EFAULT;
 		return kvm_riscv_dsm_hsm_start(kvm, &params);
 	}
+#endif
 	}
 #endif
 
-	return -EINVAL;
+	return -ENOTTY;
 }

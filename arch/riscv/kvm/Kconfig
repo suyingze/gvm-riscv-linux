@@ -46,4 +46,18 @@ config KVM_DSM_IRQ_FORWARD
 	  userspace via KVM_EXIT_DSM_SEND_IRQ so a distributed runtime
 	  can route and reinject them on another QEMU/KVM instance.
 
+config KVM_DSM
+	bool
+	depends on KVM
+
+config KVM_DSM_TCP
+	bool "KVM distributed shared memory over TCP"
+	depends on KVM && INET
+	select KVM_DSM
+	default n
+	help
+	  Enable the TCP transport and Ivy page-coherence protocol used by
+	  GiantVM distributed shared memory.  The initial RISC-V port does not
+	  include the optional RDMA transport.
+
 endif # VIRTUALIZATION
