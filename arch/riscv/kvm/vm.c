@@ -268,13 +268,22 @@ static int kvm_riscv_dsm_hsm_start(struct kvm *kvm,
 	struct kvm_cpu_context *reset_cntx;
 	struct kvm_vcpu *target_vcpu;
 	u64 old_time_delta;
+	u64 new_time_delta;
 	u64 host_cycles;
 	u64 guest_cycles;
+	bool timer_synced_now = false;
 	int ret = 0;
 
 	target_vcpu = kvm_get_vcpu_by_id(kvm, params->target_vcpu_id);
 	if (!target_vcpu)
 		return -EINVAL;
+
+#ifdef CONFIG_KVM_DSM
+	ret = kvm_dsm_sync_remote_gpa(kvm, params->opaque,
+				      params->source_dsm_id);
+	if (ret)
+		return ret;
+#endif
 
 	spin_lock(&target_vcpu->arch.mp_state_lock);
 
@@ -283,18 +292,33 @@ static int kvm_riscv_dsm_hsm_start(struct kvm *kvm,
 		goto out;
 	}
 
-	old_time_delta = kvm->arch.timer.time_delta;
-	if (old_time_delta != params->time_delta) {
-		WRITE_ONCE(kvm->arch.timer.time_delta, params->time_delta);
-		pr_info("kvm-riscv-dsm: timer sync old_time_delta=%lld new_time_delta=%lld\n",
-			(s64)old_time_delta, (s64)params->time_delta);
-	}
-
 	host_cycles = get_cycles64();
+	spin_lock(&kvm->arch.dsm_timer_lock);
+	old_time_delta = kvm->arch.timer.time_delta;
+	if (!kvm->arch.dsm_timer_synced) {
+		/*
+		 * The source and target host counters have unrelated origins.
+		 * Rebase the source guest-time snapshot onto this host's counter.
+		 * Synchronize once per VM so later HSM starts cannot move time
+		 * backwards because of network-latency jitter.
+		 */
+		new_time_delta = params->guest_cycles - host_cycles;
+		WRITE_ONCE(kvm->arch.timer.time_delta, new_time_delta);
+		kvm->arch.dsm_timer_synced = true;
+		timer_synced_now = true;
+	}
 	guest_cycles = host_cycles + kvm->arch.timer.time_delta;
-	pr_info("kvm-riscv-dsm: hsm receive source=%u target=%u host_cycles=%llu guest_cycles=%llu time_delta=%lld\n",
+	spin_unlock(&kvm->arch.dsm_timer_lock);
+
+	if (timer_synced_now)
+		pr_info("kvm-riscv-dsm: timer sync source_guest_cycles=%llu old_time_delta=%lld new_time_delta=%lld\n",
+			params->guest_cycles, (s64)old_time_delta,
+			(s64)kvm->arch.timer.time_delta);
+
+	pr_info("kvm-riscv-dsm: hsm receive source=%u target=%u host_cycles=%llu guest_cycles=%llu source_guest_cycles=%llu time_delta=%lld synced_now=%u\n",
 		params->vcpu_id, params->target_vcpu_id, host_cycles,
-		guest_cycles, (s64)kvm->arch.timer.time_delta);
+		guest_cycles, params->guest_cycles,
+		(s64)kvm->arch.timer.time_delta, timer_synced_now);
 
 	reset_cntx = &target_vcpu->arch.guest_reset_context;
 	reset_cntx->sepc = params->start_addr;

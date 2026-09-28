@@ -32,6 +32,8 @@ void kvm_dsm_release(struct kvm *kvm, struct kvm_memslots *slot, gpa_t gpa,
 void kvm_dsm_vcpu_release(struct kvm_vcpu *vcpu, struct kvm_memslots *slots,
 		gpa_t gpa, unsigned long len);
 
+int kvm_dsm_sync_remote_gpa(struct kvm *kvm, gpa_t gpa, u32 owner);
+
 int kvm_dsm_alloc(struct kvm *kvm);
 void kvm_dsm_stop(struct kvm *kvm);
 void kvm_dsm_free(struct kvm *kvm);
@@ -88,6 +90,12 @@ static inline void kvm_dsm_release(struct kvm *kvm, struct kvm_memslots *slot,
 static inline void kvm_dsm_vcpu_release(struct kvm_vcpu *vcpu,
 		struct kvm_memslots *slots, gpa_t gpa, unsigned long len)
 {
+}
+
+static inline int kvm_dsm_sync_remote_gpa(struct kvm *kvm, gpa_t gpa,
+					  u32 owner)
+{
+	return 0;
 }
 
 static inline int kvm_dsm_alloc(struct kvm *kvm)

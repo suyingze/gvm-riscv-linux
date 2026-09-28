@@ -107,10 +107,17 @@ static int kvm_sbi_ext_hsm_handler(struct kvm_vcpu *vcpu, struct kvm_run *run,
 			run->exit_reason = KVM_EXIT_DSM_HSM_START;
 			run->dsm_riscv_hsm.vcpu_id = vcpu->vcpu_id;
 			run->dsm_riscv_hsm.target_vcpu_id = cp->a0;
+			run->dsm_riscv_hsm.source_dsm_id = vcpu->kvm->arch.dsm_id;
+			run->dsm_riscv_hsm.pad = 0;
 			run->dsm_riscv_hsm.start_addr = cp->a1;
 			run->dsm_riscv_hsm.opaque = cp->a2;
-			run->dsm_riscv_hsm.time_delta =
-				vcpu->kvm->arch.timer.time_delta;
+			/*
+			 * A host-local time_delta cannot be reused on another physical
+			 * machine because get_cycles64() has a different origin there.
+			 * Forward the source guest counter snapshot instead; the target
+			 * derives its own local delta from that snapshot.
+			 */
+			run->dsm_riscv_hsm.guest_cycles = guest_cycles;
 			retdata->uexit = true;
 		}
 #endif
