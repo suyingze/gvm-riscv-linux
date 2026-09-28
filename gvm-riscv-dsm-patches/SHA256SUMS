@@ -1,0 +1,3 @@
+5e3754154f68d9a5c4c89b183756ff0829c1d77c8b4e16340932340ab8b3a65c  0001-kvm-riscv-add-minimal-tcp-ivy-dsm.patch
+455d9d0cb7543c853a360cbb0cf0e396e59076af12956e053fe3cfef984cb2d9  0002-kvm-riscv-disable-sbi-sta-for-dsm.patch
+6c0aed5d2a9ac8f9812a219040c9b209047b45de625df02100d89fe720b91623  0003-KVM-RISC-V-synchronize-remote-HSM-startup.patch

@@ -1,0 +1,288 @@
+From 14a530dc386a0b1f6a26da2effa146c463255fe5 Mon Sep 17 00:00:00 2001
+From: syz <syz@local>
+Date: Mon, 28 Sep 2026 19:08:32 +0800
+Subject: [PATCH] KVM: RISC-V: synchronize remote HSM startup
+
+Fetch the secondary boot page from its source DSM owner before starting a remote vCPU, and carry the source node plus guest counter sample through the HSM ABI.
+
+Rebase the target host timer once per VM so unrelated physical counters cannot move guest time backwards. Also expose the existing DSM trace switch as the dsm_debug module parameter.
+---
+ arch/riscv/include/asm/kvm_host.h |  6 +++
+ arch/riscv/kvm/dsm.c              | 76 +++++++++++++++++++++++++++++++
+ arch/riscv/kvm/dsm.h              |  8 ++++
+ arch/riscv/kvm/vcpu_sbi_hsm.c     | 11 ++++-
+ arch/riscv/kvm/vcpu_timer.c       |  4 ++
+ arch/riscv/kvm/vm.c               | 40 ++++++++++++----
+ include/uapi/linux/kvm.h          |  5 +-
+ 7 files changed, 139 insertions(+), 11 deletions(-)
+
+diff --git a/arch/riscv/include/asm/kvm_host.h b/arch/riscv/include/asm/kvm_host.h
+index 56e57dea9758..8aeec371084f 100644
+--- a/arch/riscv/include/asm/kvm_host.h
++++ b/arch/riscv/include/asm/kvm_host.h
+@@ -106,6 +106,12 @@ struct kvm_arch {
+ 	/* Guest Timer */
+ 	struct kvm_guest_timer timer;
+ 
++#ifdef CONFIG_KVM_DSM_IRQ_FORWARD
++	/* Cross-host timer offset is derived once from a source guest-time sample. */
++	spinlock_t dsm_timer_lock;
++	bool dsm_timer_synced;
++#endif
++
+ 	/* AIA Guest/VM context */
+ 	struct kvm_aia aia;
+ 
+diff --git a/arch/riscv/kvm/dsm.c b/arch/riscv/kvm/dsm.c
+index aa85efe059b8..911b1c64d588 100644
+--- a/arch/riscv/kvm/dsm.c
++++ b/arch/riscv/kvm/dsm.c
+@@ -22,11 +22,15 @@
+ #endif
+ 
+ #include <linux/kthread.h>
++#include <linux/moduleparam.h>
+ #include <linux/mmu_context.h>
+ 
+ 
+ #ifdef KVM_DSM_DEBUG
+ bool kvm_dsm_dbg_verbose = 0;
++module_param_named(dsm_debug, kvm_dsm_dbg_verbose, bool, 0644);
++MODULE_PARM_DESC(dsm_debug,
++		 "Enable verbose RISC-V KVM DSM/Ivy transaction tracing");
+ #endif
+ 
+ static atomic_t gvm_dsm_hvaslot_miss_log_count[DSM_MAX_INSTANCES];
+@@ -564,6 +568,78 @@ void kvm_dsm_vcpu_release_page(struct kvm_vcpu *vcpu,
+ 	kvm_dsm_release_page(vcpu->kvm, slot, gfn);
+ }
+ 
++/*
++ * Synchronize a Guest page before a remotely started vCPU can consume it.
++ *
++ * HSM messages and Ivy page transactions use independent TCP connections.
++ * Force the local copy invalid and fetch it from the source owner so that a
++ * target vCPU cannot run through a stale G-stage mapping before an outstanding
++ * DSM invalidation becomes visible.
++ */
++int kvm_dsm_sync_remote_gpa(struct kvm *kvm, gpa_t gpa, u32 owner)
++{
++	struct kvm_dsm_memory_slot *hvaslot;
++	struct kvm_memory_slot *acquired_slot;
++	struct kvm_memory_slot *memslot;
++	gfn_t gfn = gpa >> PAGE_SHIFT;
++	hfn_t vfn;
++	int idx;
++	int ret;
++
++	if (!READ_ONCE(kvm->arch.dsm_enabled))
++		return 0;
++	if (owner >= READ_ONCE(kvm->arch.cluster_iplist_len) ||
++	    owner == READ_ONCE(kvm->arch.dsm_id))
++		return -EINVAL;
++	if (WARN_ON(kvm->mm != current->mm))
++		return -EINVAL;
++
++	idx = srcu_read_lock(&kvm->srcu);
++	memslot = __gfn_to_memslot(__kvm_memslots(kvm, 0), gfn);
++	if (!kvm_dsm_memslot_is_ram(memslot)) {
++		ret = 0;
++		goto out_srcu;
++	}
++
++	vfn = __gfn_to_vfn_memslot(memslot, gfn);
++	hvaslot = gfn_to_hvaslot(kvm, memslot, gfn);
++	if (!hvaslot || !kvm_dsm_hvaslot_matches_gfn(hvaslot, memslot, gfn)) {
++		ret = -EFAULT;
++		goto out_srcu;
++	}
++
++	dsm_lock(kvm, hvaslot, vfn, memslot);
++	dsm_lock_fast_path(hvaslot, vfn, false);
++
++	dsm_change_state(hvaslot, vfn, DSM_INVALID);
++	dsm_set_prob_owner(hvaslot, vfn, owner);
++	bitmap_zero(hvaslot->vfn_dsm_state[
++			    dsm_vfn_index(hvaslot, vfn)].copyset,
++		    DSM_MAX_INSTANCES);
++	kvm_dsm_apply_access_right(kvm, hvaslot, vfn, DSM_INVALID, memslot);
++
++	dsm_unlock_fast_path(hvaslot, vfn, false);
++	dsm_unlock(kvm, hvaslot, vfn, memslot);
++
++	/*
++	 * Fetch while the target vCPU is still stopped. Besides updating the
++	 * bytes, this establishes the normal Ivy version/copyset state before
++	 * the first G-stage mapping is installed.
++	 */
++	ret = kvm_dsm_acquire_page(kvm, &acquired_slot, gfn, false);
++	if (ret < 0)
++		goto out_srcu;
++	kvm_dsm_release_page(kvm, acquired_slot, gfn);
++	ret = 0;
++
++	pr_info("kvm-riscv-dsm: synchronized remote HSM page gpa=0x%llx gfn=0x%llx owner=%u\n",
++		(unsigned long long)gpa, (unsigned long long)gfn, owner);
++
++out_srcu:
++	srcu_read_unlock(&kvm->srcu, idx);
++	return ret;
++}
++
+ int kvm_dsm_acquire(struct kvm *kvm, struct kvm_memslots **slots, gpa_t gpa,
+ 		unsigned long len, bool write)
+ {
+diff --git a/arch/riscv/kvm/dsm.h b/arch/riscv/kvm/dsm.h
+index 2699d2748195..3aec53a3a5e6 100644
+--- a/arch/riscv/kvm/dsm.h
++++ b/arch/riscv/kvm/dsm.h
+@@ -32,6 +32,8 @@ void kvm_dsm_release(struct kvm *kvm, struct kvm_memslots *slot, gpa_t gpa,
+ void kvm_dsm_vcpu_release(struct kvm_vcpu *vcpu, struct kvm_memslots *slots,
+ 		gpa_t gpa, unsigned long len);
+ 
++int kvm_dsm_sync_remote_gpa(struct kvm *kvm, gpa_t gpa, u32 owner);
++
+ int kvm_dsm_alloc(struct kvm *kvm);
+ void kvm_dsm_stop(struct kvm *kvm);
+ void kvm_dsm_free(struct kvm *kvm);
+@@ -90,6 +92,12 @@ static inline void kvm_dsm_vcpu_release(struct kvm_vcpu *vcpu,
+ {
+ }
+ 
++static inline int kvm_dsm_sync_remote_gpa(struct kvm *kvm, gpa_t gpa,
++					  u32 owner)
++{
++	return 0;
++}
++
+ static inline int kvm_dsm_alloc(struct kvm *kvm)
+ {
+ 	return 0;
+diff --git a/arch/riscv/kvm/vcpu_sbi_hsm.c b/arch/riscv/kvm/vcpu_sbi_hsm.c
+index d5843dadd4b1..2f7e61a83695 100644
+--- a/arch/riscv/kvm/vcpu_sbi_hsm.c
++++ b/arch/riscv/kvm/vcpu_sbi_hsm.c
+@@ -107,10 +107,17 @@ static int kvm_sbi_ext_hsm_handler(struct kvm_vcpu *vcpu, struct kvm_run *run,
+ 			run->exit_reason = KVM_EXIT_DSM_HSM_START;
+ 			run->dsm_riscv_hsm.vcpu_id = vcpu->vcpu_id;
+ 			run->dsm_riscv_hsm.target_vcpu_id = cp->a0;
++			run->dsm_riscv_hsm.source_dsm_id = vcpu->kvm->arch.dsm_id;
++			run->dsm_riscv_hsm.pad = 0;
+ 			run->dsm_riscv_hsm.start_addr = cp->a1;
+ 			run->dsm_riscv_hsm.opaque = cp->a2;
+-			run->dsm_riscv_hsm.time_delta =
+-				vcpu->kvm->arch.timer.time_delta;
++			/*
++			 * A host-local time_delta cannot be reused on another physical
++			 * machine because get_cycles64() has a different origin there.
++			 * Forward the source guest counter snapshot instead; the target
++			 * derives its own local delta from that snapshot.
++			 */
++			run->dsm_riscv_hsm.guest_cycles = guest_cycles;
+ 			retdata->uexit = true;
+ 		}
+ #endif
+diff --git a/arch/riscv/kvm/vcpu_timer.c b/arch/riscv/kvm/vcpu_timer.c
+index 75486b25ac45..d419d732dc52 100644
+--- a/arch/riscv/kvm/vcpu_timer.c
++++ b/arch/riscv/kvm/vcpu_timer.c
+@@ -360,4 +360,8 @@ void kvm_riscv_guest_timer_init(struct kvm *kvm)
+ 
+ 	riscv_cs_get_mult_shift(&gt->nsec_mult, &gt->nsec_shift);
+ 	gt->time_delta = -get_cycles64();
++#ifdef CONFIG_KVM_DSM_IRQ_FORWARD
++	spin_lock_init(&kvm->arch.dsm_timer_lock);
++	kvm->arch.dsm_timer_synced = false;
++#endif
+ }
+diff --git a/arch/riscv/kvm/vm.c b/arch/riscv/kvm/vm.c
+index 0701265a291c..5d6709f4a713 100644
+--- a/arch/riscv/kvm/vm.c
++++ b/arch/riscv/kvm/vm.c
+@@ -268,14 +268,23 @@ static int kvm_riscv_dsm_hsm_start(struct kvm *kvm,
+ 	struct kvm_cpu_context *reset_cntx;
+ 	struct kvm_vcpu *target_vcpu;
+ 	u64 old_time_delta;
++	u64 new_time_delta;
+ 	u64 host_cycles;
+ 	u64 guest_cycles;
++	bool timer_synced_now = false;
+ 	int ret = 0;
+ 
+ 	target_vcpu = kvm_get_vcpu_by_id(kvm, params->target_vcpu_id);
+ 	if (!target_vcpu)
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_KVM_DSM
++	ret = kvm_dsm_sync_remote_gpa(kvm, params->opaque,
++				      params->source_dsm_id);
++	if (ret)
++		return ret;
++#endif
++
+ 	spin_lock(&target_vcpu->arch.mp_state_lock);
+ 
+ 	if (!kvm_riscv_vcpu_stopped(target_vcpu)) {
+@@ -283,18 +292,33 @@ static int kvm_riscv_dsm_hsm_start(struct kvm *kvm,
+ 		goto out;
+ 	}
+ 
++	host_cycles = get_cycles64();
++	spin_lock(&kvm->arch.dsm_timer_lock);
+ 	old_time_delta = kvm->arch.timer.time_delta;
+-	if (old_time_delta != params->time_delta) {
+-		WRITE_ONCE(kvm->arch.timer.time_delta, params->time_delta);
+-		pr_info("kvm-riscv-dsm: timer sync old_time_delta=%lld new_time_delta=%lld\n",
+-			(s64)old_time_delta, (s64)params->time_delta);
++	if (!kvm->arch.dsm_timer_synced) {
++		/*
++		 * The source and target host counters have unrelated origins.
++		 * Rebase the source guest-time snapshot onto this host's counter.
++		 * Synchronize once per VM so later HSM starts cannot move time
++		 * backwards because of network-latency jitter.
++		 */
++		new_time_delta = params->guest_cycles - host_cycles;
++		WRITE_ONCE(kvm->arch.timer.time_delta, new_time_delta);
++		kvm->arch.dsm_timer_synced = true;
++		timer_synced_now = true;
+ 	}
+-
+-	host_cycles = get_cycles64();
+ 	guest_cycles = host_cycles + kvm->arch.timer.time_delta;
+-	pr_info("kvm-riscv-dsm: hsm receive source=%u target=%u host_cycles=%llu guest_cycles=%llu time_delta=%lld\n",
++	spin_unlock(&kvm->arch.dsm_timer_lock);
++
++	if (timer_synced_now)
++		pr_info("kvm-riscv-dsm: timer sync source_guest_cycles=%llu old_time_delta=%lld new_time_delta=%lld\n",
++			params->guest_cycles, (s64)old_time_delta,
++			(s64)kvm->arch.timer.time_delta);
++
++	pr_info("kvm-riscv-dsm: hsm receive source=%u target=%u host_cycles=%llu guest_cycles=%llu source_guest_cycles=%llu time_delta=%lld synced_now=%u\n",
+ 		params->vcpu_id, params->target_vcpu_id, host_cycles,
+-		guest_cycles, (s64)kvm->arch.timer.time_delta);
++		guest_cycles, params->guest_cycles,
++		(s64)kvm->arch.timer.time_delta, timer_synced_now);
+ 
+ 	reset_cntx = &target_vcpu->arch.guest_reset_context;
+ 	reset_cntx->sepc = params->start_addr;
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 63c2cffbc89b..ac9bdc9575cf 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -238,9 +238,12 @@ struct kvm_dsm_riscv_ipi {
+ struct kvm_dsm_riscv_hsm {
+ 	__u32 vcpu_id;
+ 	__u32 target_vcpu_id;
++	__u32 source_dsm_id;
++	__u32 pad;
+ 	__u64 start_addr;
+ 	__u64 opaque;
+-	__u64 time_delta;
++	/* Guest counter value sampled by the source host. */
++	__u64 guest_cycles;
+ };
+ 
+ #define KVM_DSM_IPI _IOW(KVMIO, 0xf3, struct kvm_dsm_riscv_ipi)
+-- 
+2.43.0
+
